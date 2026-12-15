@@ -43,6 +43,11 @@ on:
         type: string
         default: auto
         required: false
+      initial-version:
+        description: "Version of the first dev prerelease (X.Y.Z, optional leading v) in a repo with no version tag yet"
+        type: string
+        default: 0.0.1
+        required: false
     outputs:
       release-version:
         description: "Release version from versioning system"
@@ -191,8 +196,71 @@ jobs:
           }
           EOF
 
-      - name: Fallback to Semantic Release (Dev)
+      - name: Bootstrap first release (Dev)
         if: steps.release-please.outputs.release_created != 'true'
+        id: first-release
+        env:
+          INITIAL_VERSION: ${{ inputs.initial-version }}
+          PRERELEASE_BRANCH: ${{ inputs.prerelease-branch }}
+          REF_NAME: ${{ github.ref_name }}
+          CONFIG_FILE: ${{ inputs.config-file }}
+          MANIFEST_FILE: ${{ inputs.manifest-file }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$INITIAL_VERSION" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid initial-version '$INITIAL_VERSION': expected X.Y.Z with an optional leading 'v' (e.g. 0.0.1)"
+            exit 1
+          fi
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+
+          if [ "$REF_NAME" != "$PRERELEASE_BRANCH" ]; then
+            echo "Not on '$PRERELEASE_BRANCH'; Semantic Release handles this branch"
+            exit 0
+          fi
+          if grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+' <<< "$(git tag --merged HEAD)"; then
+            echo "Version tags found; Semantic Release computes the next version"
+            exit 0
+          fi
+
+          # Release Please takes a manifest version other than 0.0.0 as released, else it uses initial-version or 1.0.0.
+          BASE="$MAJOR.$MINOR.$PATCH"
+          MANIFEST_VERSION=$(jq -r '(([.["."]] + [to_entries[].value] | map(select(type == "string")) | first)) // empty' "$MANIFEST_FILE" 2>/dev/null || true)
+          if [[ "$MANIFEST_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] && [ "$MANIFEST_VERSION" != "0.0.0" ]; then
+            M=("${BASH_REMATCH[@]:1}")
+            if (( 10#$MAJOR < 10#${M[0]} || (10#$MAJOR == 10#${M[0]} && (10#$MINOR < 10#${M[1]} || (10#$MINOR == 10#${M[1]} && 10#$PATCH <= 10#${M[2]}))) )); then
+              echo "::warning::The dev channel starts at $BASE, but Release Please takes $MANIFEST_VERSION from '$MANIFEST_FILE' as already released. Pass an initial-version above $MANIFEST_VERSION."
+            fi
+          else
+            STABLE=$(jq -r '.packages["."]["initial-version"] // .["initial-version"] // empty' "$CONFIG_FILE" 2>/dev/null || true)
+            STABLE="${STABLE:-1.0.0}"
+            if [ "$STABLE" != "$BASE" ]; then
+              echo "::warning::The dev channel starts at $BASE, but Release Please will publish $STABLE as the first stable release. Add \"initial-version\": \"$BASE\" to '$CONFIG_FILE'."
+            fi
+          fi
+
+          VERSION="$BASE-dev.1"
+          TAG="v$VERSION"
+          NOTE_REF="semantic-release-$TAG"
+          # Semantic Release ignores a prerelease tag without a note for this channel and restarts at 1.0.0-dev.1.
+          git tag "$TAG" HEAD
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            notes --ref "$NOTE_REF" add -f -m "{\"channels\":[\"$PRERELEASE_BRANCH\"]}" "$TAG"
+          git push --atomic origin "refs/tags/$TAG" "refs/notes/$NOTE_REF"
+
+          echo "No version tag found; first dev release is $TAG"
+          {
+            echo "published=true"
+            echo "version=$VERSION"
+            echo "major=$MAJOR"
+            echo "minor=$MINOR"
+            echo "patch=$PATCH"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fallback to Semantic Release (Dev)
+        if: steps.release-please.outputs.release_created != 'true' && steps.first-release.outputs.published != 'true'
         id: semantic-release
         uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
         env:
@@ -222,12 +290,13 @@ jobs:
           fi
 
       - name: Create GitHub Pre-release (Dev)
-        if: inputs.create-pre-release && steps.semantic-release.outputs.new_release_published == 'true'
+        if: inputs.create-pre-release && (steps.semantic-release.outputs.new_release_published == 'true' || steps.first-release.outputs.published == 'true')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEW_VERSION: ${{ steps.semantic-release.outputs.new_release_version || steps.first-release.outputs.version }}
         run: |
           TITLE="${{ inputs.release-title }}"
-          VERSION="v${{ steps.semantic-release.outputs.new_release_version }}"
+          VERSION="v${NEW_VERSION}"
           GENERATE="${{ inputs.generate-notes }}"
           ARGS=("--prerelease")
           if [ -n "$TITLE" ]; then
@@ -257,6 +326,14 @@ jobs:
             echo "minor=${{ steps.semantic-release.outputs.new_release_minor_version }}" >> $GITHUB_OUTPUT
             echo "patch=${{ steps.semantic-release.outputs.new_release_patch_version }}" >> $GITHUB_OUTPUT
             echo "Dev release created: ${{ steps.semantic-release.outputs.new_release_version }}"
+          elif [ "${{ steps.first-release.outputs.published }}" == "true" ]; then
+            echo "version=v${{ steps.first-release.outputs.version }}" >> $GITHUB_OUTPUT
+            echo "type=dev" >> $GITHUB_OUTPUT
+            echo "published=true" >> $GITHUB_OUTPUT
+            echo "major=${{ steps.first-release.outputs.major }}" >> $GITHUB_OUTPUT
+            echo "minor=${{ steps.first-release.outputs.minor }}" >> $GITHUB_OUTPUT
+            echo "patch=${{ steps.first-release.outputs.patch }}" >> $GITHUB_OUTPUT
+            echo "First dev release created: ${{ steps.first-release.outputs.version }}"
           else
             echo "type=none" >> $GITHUB_OUTPUT
             echo "published=false" >> $GITHUB_OUTPUT
