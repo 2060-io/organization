@@ -55,6 +55,63 @@ If neither system determines that a release should be created, the workflow outp
 | `prerelease-branch` | `string` | `main` | Branch that Semantic Release treats as the `dev` prerelease branch. |
 | `breaking-release-type` | `string` | `auto` | Bump applied to breaking changes in development (Semantic Release) releases: `major`, `minor`, `patch`, or `auto`. |
 | `feat-release-type` | `string` | `auto` | Bump applied to `feat` commits in development (Semantic Release) releases: `major`, `minor`, `patch`, or `auto`. |
+| `initial-version` | `string` | `0.0.1` | Version of the first development release in a repository with no version tag yet: `X.Y.Z`, with an optional leading `v`. See [First development release](#first-development-release). |
+
+### First development release
+
+Semantic Release always starts at `1.0.0-dev.1` and has no option to change it. The workflow therefore
+creates the first development release itself, but only when **all** of these are true:
+
+* Release Please did not create a stable release in this run.
+* The run is on `prerelease-branch`.
+* No tag that starts with `v<major>.<minor>.<patch>` is merged into the current commit.
+
+In that case the workflow tags the current commit `v<initial-version>-dev.1` (with the default, `v0.0.1-dev.1`),
+reports it through the usual outputs with `release-type: dev`, and skips Semantic Release for that run.
+It also adds the Git note that Semantic Release keeps for each tag (`refs/notes/semantic-release-<tag>`,
+`{"channels":["<prerelease-branch>"]}`). Without that note Semantic Release ignores the tag and starts
+again at `1.0.0-dev.1`. From the second run on, Semantic Release continues from the tag, for example
+`0.0.1-dev.1 → 0.0.1-dev.2`.
+
+A repository that already has a version tag is not affected: `initial-version` is read only for the first
+development release, and Semantic Release runs exactly as before.
+
+> **Keep it consistent with Release Please yourself:** `initial-version` is independent of the Release
+> Please manifest and of its `initial-version` config key. If the first stable release must follow the
+> development line (for example `0.0.1`), set the Release Please side to match.
+
+On the bootstrap run only, the workflow compares the two and emits a `::warning::` when they disagree.
+The warning never fails the job, and a missing or malformed manifest or config counts as missing:
+
+| Manifest version (`manifest-file`) | First stable release from Release Please | Warning when |
+| ---------------------------------- | ---------------------------------------- | ------------ |
+| missing, malformed or `0.0.0` | `initial-version` in `config-file` (`packages["."]`, then top level), else `1.0.0` | it differs from the workflow's `initial-version` |
+| any other version `M` | a bump of `M`, because Release Please takes `M` as already released | the workflow's `initial-version` is not above `M` |
+
+#### Recipe for a new repository
+
+Start the manifest at `0.0.0` and set the same `initial-version` in the Release Please config:
+
+```json
+// .release-please-manifest.json
+{ ".": "0.0.0" }
+```
+
+```json
+// release-please-config.json
+{
+  "initial-version": "0.0.1",
+  "packages": { ".": { "release-type": "node" } }
+}
+```
+
+With the default workflow input, the first development release is `0.0.1-dev.1` and the first stable
+release from Release Please is `0.0.1`, with no warning.
+
+> **Note:** the first run publishes a development release even when the new commits are only `chore:`
+> or `docs:`, because the version comes from the input and not from the commit analysis.
+
+An invalid value (for example `1.0`, `1.0.0-rc.1` or `01.0.0`) fails the job with an explicit error.
 
 ### How development bumps are resolved
 
