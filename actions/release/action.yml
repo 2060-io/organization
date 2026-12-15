@@ -1,0 +1,75 @@
+name: Release
+description: |
+  Resolves the next version from git tags and conventional commits, keeps a release pull
+  request per branch, publishes the stable release when that pull request is merged, and
+  tags dev prereleases. Node built-ins only. Called by resolve-version-call.yml; run it
+  from a full clone (`fetch-depth: 0`).
+inputs:
+  token:
+    description: "Token with contents and pull-requests write access"
+    required: false
+    default: ${{ github.token }}
+  tag-prefix:
+    description: "Prefix of the release tags this tool owns"
+    required: false
+    default: v
+  initial-version:
+    description: "First stable version when no tag with tag-prefix is merged into the branch"
+    required: false
+    default: 0.0.1
+  version-files:
+    description: "Extra version files, one per line: `path` (lines marked x-release-please-version) or `path:$.json.path`"
+    required: false
+    default: ""
+  prerelease-branch:
+    description: "Branch that publishes dev prereleases"
+    required: false
+    default: main
+  breaking-release-type:
+    description: "Bump for breaking changes: auto, major, minor or patch"
+    required: false
+    default: auto
+  feat-release-type:
+    description: "Bump for feat commits: auto, major, minor or patch"
+    required: false
+    default: auto
+  create-pre-release:
+    description: "Create a GitHub pre-release for dev versions"
+    required: false
+    default: "false"
+  generate-notes:
+    description: "Use GitHub generated release notes"
+    required: false
+    default: "false"
+  release-title:
+    description: "Prefix for the GitHub release title"
+    required: false
+    default: ""
+  config-file:
+    description: "Deprecated and ignored"
+    required: false
+    default: release-please-config.json
+  manifest-file:
+    description: "Deprecated and ignored"
+    required: false
+    default: .release-please-manifest.json
+  bump-minor-pre-major:
+    description: "Deprecated and ignored"
+    required: false
+    default: "true"
+outputs:
+  version:
+    description: "Tag name of the release: tag-prefix + X.Y.Z or X.Y.Z-dev.N"
+  type:
+    description: "stable, dev or none"
+  published:
+    description: "true when this run published a release"
+  major:
+    description: "Major version component"
+  minor:
+    description: "Minor version component"
+  patch:
+    description: "Patch version component"
+runs:
+  using: node24
+  main: index.mjs
