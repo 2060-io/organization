@@ -2,43 +2,186 @@
 
 ## Overview
 
-The **Stable Versioning** workflow provides automated version management for repositories that require both stable releases and development prereleases. It integrates two automated release systems:
+The **Stable Versioning** workflow (`resolve-version-call.yml`) gives a repository stable releases and
+development prereleases from one set of rules. It needs no configuration file: the only state is the
+git tags of the repository.
 
-1. **Release Please** – Used to create stable releases based on conventional commits.
-2. **Semantic Release** – Used as a fallback mechanism to generate development prereleases when no stable release is produced.
+The work is done by the [`actions/release`](../../../actions/release) tool of this repository. It uses
+Node.js built-ins only: nothing is installed at run time. The workflow checks the tool out at the same
+commit as the workflow file (`job.workflow_sha`), so a caller that pins the workflow to a commit runs
+the tool of that commit.
 
-This workflow is designed to be invoked using `workflow_call` from other workflows within the same repository. It ensures that each invoking workflow receives consistent versioning information, including version numbers and release metadata.
+On every push to a branch the workflow:
+
+1. Finds the **last release**: the highest stable tag with the `tag-prefix` that is merged into the branch.
+2. Publishes a **stable release** if the release pull request of the branch was merged since then.
+3. Computes the **next version** from the commits after the last release, and opens or updates the
+   **release pull request** `release-pr/<branch>` with that version.
+4. On the `prerelease-branch`, tags a **dev prerelease** `<next version>-dev.N` when there are new
+   releasable commits.
+
+Stable and dev versions come from the same computation, so they cannot disagree.
 
 ---
 
-## Release Strategy
+## Versioning rules
 
-The workflow implements a two–tier versioning approach:
+### Releasable commits
 
-### Stable Release
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/). These produce a release:
 
-If **Release Please** determines that a stable release should be created, the workflow:
+| Commit | Bump |
+| ------ | ---- |
+| Breaking change: `type!:` header, or a `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer | `breaking-release-type` |
+| `feat:` (or `feature:`) | `feat-release-type` |
+| `fix:`, `perf:`, `revert:`, `refactor:`, `build:` | patch |
 
-* Generates a version tag
-* Produces release notes
-* Outputs semantic version components (major, minor, patch)
-* Marks the release as published with type `latest`
+All other types (`chore:`, `docs:`, `ci:`, `test:`, `style:` …) and non-conventional commits produce no
+release. Commit types are not case-sensitive. The highest bump among the commits after the last release
+wins.
 
-### Development Release
+### Bump levels
 
-If no stable release is produced:
+With `breaking-release-type` and `feat-release-type` left at `auto`, the organization standard applies:
 
-* **Semantic Release** is executed as a fallback
-* Generates a prerelease version (for example: `1.4.0-dev.3`)
-* Produces version metadata
-* Marks the release as published with type `dev`
+| Last release | Breaking change | `feat` | `fix`, `perf`, `revert`, `refactor`, `build` |
+| ------------ | --------------- | ------ | -------------------------------------------- |
+| `>= 1.0.0` | major (`1.4.2 → 2.0.0`) | minor (`1.4.2 → 1.5.0`) | patch |
+| `0.x.y` | minor (`0.3.2 → 0.4.0`) | patch (`0.3.2 → 0.3.3`) | patch |
 
-### No Release
+Set either input to `major`, `minor` or `patch` to override that rule in every version range.
 
-If neither system determines that a release should be created, the workflow outputs:
+### Forcing a version: `Release-As`
 
-* `type=none`
-* `published=false`
+A commit with a `Release-As: X.Y.Z` footer forces the next version, for example to move to `1.0.0` or to
+open `2.0.0`:
+
+```
+chore: open the 1.0 line
+
+Release-As: 1.0.0
+```
+
+The newest `Release-As` after the last release wins. It must be higher than the last release and inside
+the line of the branch (see below); otherwise the job fails with a clear error.
+
+### First release
+
+When no stable tag with `tag-prefix` is merged into the branch, the next version is exactly
+`initial-version` (default `0.0.1`). A repository that already has a version but no tag for it, passes
+the version it wants to publish first:
+
+```yaml
+with:
+  initial-version: 1.1.0
+```
+
+If the repository has stable tags with another prefix, the job emits a warning that names one of them,
+since starting at `initial-version` is then probably wrong. Set `tag-prefix` to adopt them.
+
+### Dev prereleases
+
+On the branch named by `prerelease-branch` (default `main`), every push with at least one releasable
+commit that no tag covers yet creates the tag `<tag-prefix><next version>-dev.N`. `N` is one more than
+the highest existing dev number for that version, so existing tags (including the ones Semantic Release
+created) keep their order. A push with only `chore:`/`docs:`/`ci:` commits, or a re-run, publishes
+nothing.
+
+Example, with `v1.4.2` as the last release:
+
+| Push | Dev release | Release pull request |
+| ---- | ----------- | -------------------- |
+| `fix: a` | `v1.4.3-dev.1` | `chore(main): release 1.4.3` |
+| `docs: b` | none | unchanged version |
+| `feat: c` | `v1.5.0-dev.1` | `chore(main): release 1.5.0` |
+| `refactor: d` | `v1.5.0-dev.2` | `chore(main): release 1.5.0` |
+
+To publish dev versions on every branch the workflow runs on, pass
+`prerelease-branch: ${{ github.ref_name }}`.
+
+---
+
+## Stable releases
+
+### The release pull request
+
+Each branch has one release pull request, from the branch `release-pr/<branch>`, titled
+`chore(<branch>): release X.Y.Z`. The tool rebuilds it on every push from the head of the branch. Its
+single commit updates:
+
+* `package.json` (`version`), when the file has one;
+* `package-lock.json` (`version` and `packages[""].version`), when present;
+* `pom.xml` (the `<version>` of `<project>`, never the one of `<parent>`);
+* every entry of `version-files`;
+* `CHANGELOG.md`, with the new section on top (created when missing).
+
+The pull request description holds the same notes. GitHub limits the size of pull request and release
+bodies, so a very long list (a first release over a long history) is cut there with a pointer to
+`CHANGELOG.md`, which always keeps the full list. The tool builds the commit on a temporary index, so
+nothing else of the working tree can enter it.
+
+### Publishing
+
+Merge the release pull request. The next run finds the release commit after the last release and
+creates the tag and the GitHub release in one API call, on that commit. Squash, merge and rebase all
+work: the commit keeps the title (`chore(main): release 1.5.0`, with ` (#12)` added by a squash). If
+you change the title before you squash, the run still recognises the pull request through the GitHub
+API, but only when the merge commit is the head of the push.
+
+The version in the title must equal the version that the commits before it give. Otherwise, for
+example when the pull request was merged before the tool could update it, the job warns and does not
+release. The next release pull request then carries the right version.
+
+The release is marked **Latest** only when it is the highest stable version of the repository, so a
+maintenance release never takes Latest from the current line.
+
+### Recovery
+
+* The tag and the release are created together. If the call fails, nothing is created, and the next run
+  or a re-run retries.
+* A re-run (`Re-run all jobs`) of a run that already published reports the same release again
+  (`new-release-published: true`), so the jobs after it can build it again.
+* Runs of the same branch are queued (`concurrency`), and dev tags are created atomically with a retry,
+  so two close pushes cannot take the same number.
+* A run whose commit is no longer the tip of the branch (an older run, or a re-run of one) still
+  publishes a merged release pull request and reports its outputs, but leaves the release pull request
+  and dev releases to the run of the tip.
+
+---
+
+## Several branches
+
+Each branch works from the tags merged into it, so `main` can be on `2.x` while `v1` continues `1.x`,
+each with its own release pull request and dev tags.
+
+A branch named `vN`, `vN.M`, `vN.x`, `vN.M.x` (also after a prefix such as `release/v2`) belongs to a
+**line**: `v1` accepts only `1.x.y`, `v1.11` only `1.11.y`. Other branches (`main`, `develop`,
+`release/foo`) accept any version.
+
+On a line branch, a bump that would leave the line falls back to the next bump that fits, with a note in
+the release pull request, in the changelog and release notes, and a workflow warning:
+
+* a breaking change on `v1` is released as a minor bump (as a `feat`);
+* a `feat` or a breaking change on `v1.11` is released as a patch bump.
+
+A branch whose last release is **below** its line opens that line: `v2` cut from a history whose last
+release is `1.13.2` releases `2.0.0` (dev `2.0.0-dev.N`), and `v2.3` after `2.2.5` releases `2.3.0`. A
+last release **above** the line (`v1` with `2.0.0` merged into it) and a `Release-As` outside the line
+fail the job.
+
+A version that is already tagged anywhere in the repository fails the job too, and the error asks for a
+commit with a `Release-As: X.Y.Z` footer that names a free version. When you cut a maintenance branch
+`v2`, move `main` to `3.0.0` with `Release-As`.
+
+Example (`vs-agent`): `main` is at `v2.0.0`, `v1` at `v1.13.2`, `v1.11` at `v1.11.1`.
+
+| Branch | Commit | Release pull request | Dev (with `prerelease-branch: ${{ github.ref_name }}`) | Latest |
+| ------ | ------ | -------------------- | ------------------------------------------------------ | ------ |
+| `main` | `feat:` | `2.1.0` | `v2.1.0-dev.1` | yes, when released |
+| `v1` | `fix:` | `1.13.3` | `v1.13.3-dev.1` | no |
+| `v1` | `feat!:` | `1.14.0`, with a note | `v1.14.0-dev.1` | no |
+| `v1.11` | `feat:` | `1.11.2`, with a note | `v1.11.2-dev.1` | no |
+| `v3` cut from `v1` | `fix:` | `3.0.0` | `v3.0.0-dev.1` | yes, when it is the highest |
 
 ---
 
@@ -46,337 +189,126 @@ If neither system determines that a release should be created, the workflow outp
 
 | Input | Type | Default | Description |
 | ----- | ---- | ------- | ----------- |
-| `bump-minor-pre-major` | `boolean` | `true` | **Deprecated** — use `feat-release-type`. Only consulted when the Release Please config cannot be read. |
-| `config-file` | `string` | `release-please-config.json` | Path to the Release Please configuration file. |
-| `manifest-file` | `string` | `.release-please-manifest.json` | Path to the Release Please manifest file. |
-| `generate-notes` | `boolean` | `false` | When `true`, uses `--generate-notes` to auto-generate release notes in GitHub's "What's Changed" format (PRs + contributors) for both stable and dev releases. |
-| `create-pre-release` | `boolean` | `false` | When `true`, creates a GitHub pre-release for development versions produced by Semantic Release. Has no effect on stable releases. |
-| `release-title` | `string` | `""` | Optional prefix for the GitHub Release title. When set, the title becomes `<release-title> <version>` (e.g. `My App v1.2.0`). Works independently of `generate-notes`. |
-| `prerelease-branch` | `string` | `main` | Branch that Semantic Release treats as the `dev` prerelease branch. |
-| `breaking-release-type` | `string` | `auto` | Bump applied to breaking changes in development (Semantic Release) releases: `major`, `minor`, `patch`, or `auto`. |
-| `feat-release-type` | `string` | `auto` | Bump applied to `feat` commits in development (Semantic Release) releases: `major`, `minor`, `patch`, or `auto`. |
+| `tag-prefix` | `string` | `v` | Prefix of the release tags. Only tags with this prefix count for the last release, dev numbers, duplicates and Latest. |
+| `initial-version` | `string` | `0.0.1` | First stable version when no tag with `tag-prefix` is merged into the branch. |
+| `version-files` | `string` | `""` | Extra files that hold the version, one per line (see below). |
+| `prerelease-branch` | `string` | `main` | Branch that publishes dev prereleases. |
+| `breaking-release-type` | `string` | `auto` | Bump for breaking changes: `major`, `minor`, `patch` or `auto`. |
+| `feat-release-type` | `string` | `auto` | Bump for `feat` commits: `major`, `minor`, `patch` or `auto`. |
+| `generate-notes` | `boolean` | `false` | Use GitHub's generated "What's Changed" notes for stable and dev releases instead of the changelog section. |
+| `create-pre-release` | `boolean` | `false` | Create a GitHub pre-release for each dev version. Without it, a dev version is only a tag. |
+| `release-title` | `string` | `""` | Prefix of the GitHub release title: `<release-title> <tag>`. |
+| `config-file` | `string` | `release-please-config.json` | **Deprecated, ignored.** Warns when set. |
+| `manifest-file` | `string` | `.release-please-manifest.json` | **Deprecated, ignored.** Warns when set. |
+| `bump-minor-pre-major` | `boolean` | `true` | **Deprecated, ignored.** Use `feat-release-type`. Warns when set to `false`. |
 
-### How development bumps are resolved
+### `version-files`
 
-Release Please owns the version policy, so the Semantic Release fallback **derives its rules from the
-same `release-please-config.json`** rather than keeping a second source of truth. With both release
-type inputs left at `auto` (the default), a repo needs no versioning inputs at all — the two channels
-cannot drift apart.
-
-Two separate Release Please keys govern pre-1.0.0 behavior, and they are easy to confuse:
-
-| Key in `release-please-config.json` | Governs |
-| ----------------------------------- | ------- |
-| `bump-minor-pre-major` | **breaking** changes bump minor instead of major |
-| `bump-patch-for-minor-pre-major` | **`feat`** commits bump patch instead of minor |
-
-Resulting dev bumps under `auto`:
-
-| Current version | Config keys | Breaking change | `feat` | `fix`, `refactor`, `build` |
-| --------------- | ----------- | --------------- | ------ | -------------------------- |
-| `>= 1.0.0` | any | **major** (`1.4.2 → 2.0.0-dev.1`) | minor | patch |
-| `0.x.y` | `bump-minor-pre-major: true` | **minor** (`0.3.2 → 0.4.0-dev.1`) | — | patch |
-| `0.x.y` | `bump-minor-pre-major: false` or unset | **patch** (`0.3.2 → 0.3.3-dev.1`) | — | patch |
-| `0.x.y` | `bump-patch-for-minor-pre-major: true` | — | **patch** | patch |
-| `0.x.y` | `bump-patch-for-minor-pre-major: false` or unset | — | **minor** | patch |
-
-Breaking changes (`feat!:`, `fix(scope)!:`, or a `BREAKING CHANGE:` footer) are resolved by their own
-rule, which takes precedence over the commit-type rules — a `feat!` commit is bumped as a breaking
-change, not as a `feat`.
-
-Setting `breaking-release-type` or `feat-release-type` to anything other than `auto` overrides the
-derived value for that rule only.
-
-#### Degraded behavior
-
-`auto` reads the current version from `manifest-file` (the root `"."` entry, or the first entry in a
-monorepo manifest) and the flags from `config-file`. Nothing here fails the job:
-
-| Situation | Breaking change | `feat` |
-| --------- | --------------- | ------ |
-| Manifest missing, empty or malformed | `major` | falls back to the deprecated `bump-minor-pre-major` input |
-| Config missing or malformed, version pre-1.0 | `patch` | `minor` (both keys read as `false`, matching Release Please's defaults) |
-
-> **Why this exists:** Semantic Release has no pre-1.0 special case — a breaking change on `0.3.2`
-> would otherwise resolve to `1.0.0-dev.1`, while Release Please would propose `0.4.0` for the same
-> commits. Deriving both rules from the Release Please config keeps the two systems on the same
-> version.
-
-> **Note on `!` in commit headers:** the `angular` preset does not recognize the `!` breaking-change
-> marker on its own, so the workflow supplies `parserOpts` with a `breakingHeaderPattern`. Without it
-> `feat!:` commits parse to no type at all and are silently dropped from the version calculation.
-
-### `generate-notes`, `create-pre-release` and `release-title` behavior
-
-These inputs are independent and can be combined freely:
-
-| Input | Effect |
-| ----- | ------ |
-| `release-title` set | Renames the release title to `<release-title> <version>` (e.g. `My App v1.2.0`). |
-| `generate-notes: true` | Replaces the default release notes with GitHub's auto-generated "What's Changed" format (`--generate-notes`): merged PRs, contributors, and full changelog link. |
-| `create-pre-release: true` | Creates a GitHub pre-release for the dev version. Without this, Semantic Release only creates a tag with no GitHub Release entry. |
-| All three set | Custom title, auto-generated notes, and a GitHub pre-release for dev versions. |
-
-The post-release steps activate based on their respective conditions:
-
-| Release type | Condition | Step | Customization |
-| ------------ | --------- | ---- | ------------- |
-| `stable` | `releases_created == 'true'` | `gh release edit` on the release created by Release Please | Title if `release-title` is set; notes if `generate-notes: true` |
-| `dev` | `create-pre-release: true` and `new-release-published == 'true'` | `gh release create --prerelease` | Title if `release-title` is set; notes if `generate-notes: true` |
-
-> **Note:** GitHub auto-generated notes list merged PRs and contributors between the previous tag and the current one, e.g.:
-> ```
-> What's Changed
-> fix: testing by @user in #49
-> feat: new feature by @user in #51
-> Full Changelog: v1.0.0...v1.1.0-dev.1
-> ```
-
----
-
-## **Required Files for Release Please**
-
-For **Release Please** to operate correctly within this workflow, you must include the minimum configuration and manifest files in the root of your repository.
-
-### **1. `release-please-config.json`**
-
-This file defines how Release Please manages versioning, changelogs, and tagging behavior.
-
-```json
-{
-  "include-component-in-tag": false,
-  "include-v-in-tag": true,
-  "separate-pull-requests": true,
-  "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": true,
-  "packages": {
-    ".": {
-      "changelog-path": "CHANGELOG.md",
-      "release-type": "node"
-    }
-  },
-  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json"
-}
-```
-
-### **2. `.release-please-manifest.json`**
-
-The manifest file contains the current version of your project. Release Please reads and updates this file automatically on each release.
-
-```json
-{
-  ".": "1.5.3"
-}
-```
-
-Both files are mandatory. Without them, Release Please will not detect components, generate release PRs, or manage version bumps.
-
----
-
-## Branch Requirements
-
-The workflow expects a `release` branch to exist.
-If the branch does not exist, it will be automatically created and pushed to the repository.
-
----
-
-## Permissions
-
-The workflow requires the following permissions:
+Two forms, one entry per line:
 
 ```yaml
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+with:
+  version-files: |
+    charts/Chart.yaml
+    docs/api/openapi.json:$.info.version
 ```
 
-These permissions enable the workflow to:
+* `path`: every line of the file that contains `x-release-please-version` gets its version replaced,
+  for example `version: 1.1.0 # x-release-please-version`.
+* `path:$.a.b`: the JSON string at that path is replaced.
 
-* Push tags and commits
-* Create or update pull requests
-* Manage release artifacts
+A listed file that is missing, or has no marked line or no string at the path, fails the job.
+
+### Tag prefix
+
+Use `tag-prefix` when the repository tags its releases with another prefix, for example
+`tag-prefix: 2060-io-website-v` for tags like `2060-io-website-v2.17.2`. Dev tags use the same prefix
+(`2060-io-website-v2.17.3-dev.1`). Tags with other prefixes are ignored.
 
 ---
 
 ## Outputs
 
-The workflow exposes several outputs so that calling workflows can use versioning information in subsequent steps (for example, during build, publish, or deployment jobs).
+| Output | Description |
+| ------ | ----------- |
+| `release-version` | Tag name of the release: `<tag-prefix>X.Y.Z` or `<tag-prefix>X.Y.Z-dev.N` (e.g. `v1.3.0`, `2060-io-website-v2.17.3`). Empty when nothing is published. |
+| `release-type` | `stable`, `dev` or `none` |
+| `new-release-published` | `true` when this run published a release |
+| `release-major` | Major version component |
+| `release-minor` | Minor version component |
+| `release-patch` | Patch version component (a number, also for dev versions) |
 
-| Output Name             | Description                                                |
-| ----------------------- | ---------------------------------------------------------- |
-| `release-version`       | Resolved version string from the release system            |
-| `release-type`          | Type of release: `stable`, `dev`, or `none`                |
-| `new-release-published` | Indicates whether a new release was successfully published |
-| `release-major`         | Major version component                                    |
-| `release-minor`         | Minor version component                                    |
-| `release-patch`         | Patch version component                                    |
+---
 
-Example values:
+## Permissions and repository settings
 
-* `release-version`: `1.3.0`
-* `release-type`: `stable`
-* `new-release-published`: `true`
-* `release-major`: `1`
-* `release-minor`: `3`
-* `release-patch`: `0`
+```yaml
+permissions:
+  contents: write       # tags, releases and the release-pr branch
+  pull-requests: write  # the release pull request
+```
+
+The repository must allow GitHub Actions to create pull requests (*Settings → Actions → General →
+Workflow permissions*). Commits and tags made with the default `GITHUB_TOKEN` do not trigger other
+workflows, so checks do not run on the release pull request.
+
+---
+
+## Migrating from Release Please and Semantic Release
+
+* Existing tags keep working: the last `v` tag is the last release, and dev numbers continue after the
+  Semantic Release ones.
+* A repository whose manifest holds a version that was never tagged must pass `initial-version` with the
+  version it wants to publish first.
+* A repository with component-style tags (`my-app-v1.2.3`) must pass `tag-prefix`.
+* After the tool opened its own release pull request, it closes the release pull requests that Release
+  Please left open for the branch (`release-please--branches--<branch>*`, opened by
+  `github-actions[bot]`), with a comment.
+* `release-please-config.json`, `.release-please-manifest.json`, the `release` branch and the
+  `refs/notes/semantic-release*` refs are no longer used and can be deleted. Any other workflow that
+  still runs Release Please must be removed, or it keeps releasing in parallel.
 
 ---
 
 ## How to Call This Workflow
-
-Below is an example of how to invoke the workflow from another workflow:
-
-```yaml
-name: Build and Publish
-
-on:
-  push:
-    branches: ["main"]
-
-jobs:
-  versioning:
-    uses: 2060-io/organization/.github/workflows/resolve-version-call.yml@main
-    with:
-      # Versioning inputs are optional: by default both rules are derived from
-      # release-please-config.json, so the dev and stable channels stay in step.
-      # breaking-release-type: minor # force breaking changes to bump minor in dev releases
-      # feat-release-type: patch     # force feat commits to bump patch in dev releases
-      generate-notes: true    # use GitHub's "What's Changed" auto-generated notes
-      create-pre-release: true   # create a GitHub pre-release for dev versions
-      release-title: "My App"    # results in "My App v1.2.0" or "My App v1.2.0-dev.1"
-
-  build:
-    runs-on: ubuntu-latest
-    needs: versioning
-    steps:
-      - run: echo "Version: ${{ needs.versioning.outputs.release-version }}"
-      - run: echo "Type: ${{ needs.versioning.outputs.release-type }}"
-      - run: echo "Published: ${{ needs.versioning.outputs.new-release-published }}"
-```
-
----
-
-## Behavior Summary
-
-1. Checks out the repository using full history.
-2. Ensures that a `release` branch exists.
-3. Runs Release Please to attempt generating a stable release.
-4. Logs Release Please output for debugging.
-5. If no stable release is produced, runs Semantic Release to create a development release.
-6. Collects and outputs all versioning data in a consistent, structured format.
-
----
-
-## Intended Use Cases
-
-This workflow is suitable for:
-
-* Monorepos or multi-service repositories needing consistent version outputs
-* Projects that combine stable release lifecycles with development prereleases
-* CI/CD pipelines that must tag, publish, and version artifacts automatically
-
----
-
-## Usage Example
-
-### Continuous Deployment Pipeline Using Stable Versioning
-
-The following example demonstrates how to consume the Stable Versioning workflow in a Continuous Deployment pipeline. This pipeline:
-
-* Invokes the versioning workflow
-* Builds and tags Docker images based on the resolved version
-* Publishes Helm charts with the resolved version tag
 
 ```yaml
 name: Continuous Deployment
 
 on:
   push:
-    branches: [main, 'release/**']
-  workflow_dispatch:
+    branches: [main, 'v[0-9]*']
 
-env:
-  DH_USERNAME: ${{ secrets.DOCKER_HUB_LOGIN }}
-  DH_TOKEN: ${{ secrets.DOCKER_HUB_PWD }}
-  IMAGE_NAME: demos-resource
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  resolve-version:
-    uses: 2060-io/organization/.github/workflows/resolve-version-call.yml@fix/unify-generate-version
+  versioning:
+    uses: 2060-io/organization/.github/workflows/resolve-version-call.yml@main
+    with:
+      prerelease-branch: ${{ github.ref_name }}  # dev versions on main and on maintenance branches
+      create-pre-release: true                   # a GitHub pre-release for each dev version
+      generate-notes: true                       # GitHub's "What's Changed" notes
+      release-title: "My App"                    # "My App v1.2.0" or "My App v1.2.0-dev.1"
 
-  docker:
-    needs: resolve-version
-    if: needs.resolve-version.outputs.new-release-published == 'true'
+  build:
     runs-on: ubuntu-latest
-    env:
-      IMAGE_TAG: ${{ needs.resolve-version.outputs.release-type }}
-      RELEASE_VERSION: ${{ needs.resolve-version.outputs.release-version }}
-      RELEASE_MAJOR: ${{ needs.resolve-version.outputs.release-major }}
-      RELEASE_MINOR: ${{ needs.resolve-version.outputs.release-minor }}
-      RELEASE_PATCH: ${{ needs.resolve-version.outputs.release-patch }}
+    needs: versioning
+    if: needs.versioning.outputs.new-release-published == 'true'
     steps:
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Log in to Docker Hub
-        run: |
-          echo "$DH_TOKEN" | docker login -u "$DH_USERNAME" --password-stdin
-
-      - name: Build Docker image
-        run: |
-          docker build -f ./apps/vs-agent/Dockerfile -t $DH_USERNAME/$IMAGE_NAME:$IMAGE_TAG .
-
-      - name: Add tags to Docker image and push to Docker Hub
-        run: |
-          if [ "$IMAGE_TAG" = "latest" ]; then
-            TAGS=("v${RELEASE_VERSION}")
-          else
-            TAGS=(
-              "v${RELEASE_MAJOR}-${IMAGE_TAG}"
-              "v${RELEASE_MAJOR}.${RELEASE_MINOR}-${IMAGE_TAG}"
-              "v${RELEASE_MAJOR}.${RELEASE_MINOR}.${RELEASE_PATCH:0:1}-${IMAGE_TAG}"
-              "v${RELEASE_VERSION}"
-            )
-          fi
-          
-          docker push $DH_USERNAME/$IMAGE_NAME:$IMAGE_TAG
-
-          for tag in "${TAGS[@]}"; do
-            echo "Dry run: docker tag $DH_USERNAME/$IMAGE_NAME:$IMAGE_TAG $DH_USERNAME/$IMAGE_NAME:$tag"
-            echo "Dry run: docker push $DH_USERNAME/$IMAGE_NAME:$tag"
-          done
-
-  helm:
-    needs: [resolve-version, docker]
-    if: needs.resolve-version.outputs.new-release-published == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Run publish-helm action
-        id: publish-helm
-        uses: 2060-io/devops/actions/publish-helm@main
-        with:
-          dh-username: ${{ secrets.DOCKER_HUB_LOGIN }}
-          dh-token: ${{ secrets.DOCKER_HUB_PWD }}
-          release-version: v${{ needs.resolve-version.outputs.release-version }}
-          charts: "./charts"
-          dry-run: true
+      - run: echo "Version: ${{ needs.versioning.outputs.release-version }}"
+      - run: echo "Type: ${{ needs.versioning.outputs.release-type }}"
 ```
 
 ---
 
 ## Security Note: Pin Third-Party Actions by SHA
 
-Third-party actions in these examples are pinned to a **full commit SHA** instead of a
-mutable tag (e.g. `actions/checkout@11bd719...` instead of `actions/checkout@v4`). A tag
-can be silently moved or republished by its maintainer, so pinning to an immutable SHA
-protects the pipeline against a compromised or hijacked action.
-
-The trailing comment (`# v4.2.2`) records the human-readable version so the pin stays
-auditable and tools like Dependabot can keep it updated.
+Third-party actions are pinned to a **full commit SHA** instead of a mutable tag (e.g.
+`actions/checkout@9c091bb…` instead of `actions/checkout@v7`). A tag can be moved or republished by its
+maintainer, so pinning to an immutable SHA protects the pipeline against a compromised action. The
+trailing comment (`# v7.0.0`) records the human-readable version.
 
 > First-party references to this org's own reusable workflows and actions
 > (`2060-io/...@main`) are intentionally kept on `@main`.

@@ -2,7 +2,7 @@
 
 ## Overview
 
-The **Discord Release Notify** workflow posts a Discord embed to a configured webhook for a published GitHub Release. It is **tag-driven**: the caller passes the release tag, and the workflow looks the release up via the GitHub API, so it works regardless of how the release was created (release-please, semantic-release, manual). It supports both stable and prerelease GitHub Releases and renders the release body as the embed description.
+The **Discord Release Notify** workflow posts a Discord embed to a configured webhook for a published GitHub Release. It is **tag-driven**: the caller passes the release tag, and the workflow looks the release up via the GitHub API, so it works regardless of how the release was created (resolve-version, manual). It supports both stable and prerelease GitHub Releases and renders the release body as the embed description.
 
 It is designed to be invoked as a **reusable workflow** through [`workflow_call`](https://docs.github.com/en/actions/using-workflows/reusing-workflows).
 
@@ -22,7 +22,7 @@ Pass the secret **explicitly** rather than `secrets: inherit`. The reusable work
 
 ## Why tag-driven (and not `release: published`)
 
-Releases cut by release-please / semantic-release run on the default `GITHUB_TOKEN`, and GitHub does **not** emit the `release: published` event for token-created releases. A standalone workflow keyed on `release: published` therefore never fires for those repos. Instead, call this workflow from the same job that creates the release (gated on the release-creation output), and pass the tag explicitly.
+Releases cut by resolve-version run on the default `GITHUB_TOKEN`, and GitHub does **not** emit the `release: published` event for token-created releases. A standalone workflow keyed on `release: published` therefore never fires for those repos. Instead, call this workflow from the same job that creates the release (gated on the release-creation output), and pass the tag explicitly.
 
 ---
 
